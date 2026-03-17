@@ -1,0 +1,15 @@
+import "./globals.css";
+import AppShell from "../components/AppShell";
+
+export const metadata = {
+  title: "ShelbyMail",
+  description: "Decentralized email on Aptos + Shelby",
+};
+
+export default function RootLayout({ children }) {
+  return (
+    <html lang="en">
+      <body><AppShell>{children}</AppShell></body>
+    </html>
+  );
+}
