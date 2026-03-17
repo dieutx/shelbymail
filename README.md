@@ -1,15 +1,21 @@
 # ShelbyMail
 
-Decentralized webmail built on Aptos blockchain and Shelby Protocol. Send encrypted on-chain messages between Aptos wallets or send emails to any address via your own SMTP server.
+Decentralized webmail built on Aptos blockchain and Shelby Protocol. Send encrypted on-chain messages between Aptos wallets, receive emails from anyone, or send emails to any address — all powered by your own SMTP server.
+
+**Live demo:** [https://mail.shelmail.xyz](https://mail.shelmail.xyz)
+
+![ShelbyMail Login](public/screenshots/login.png)
 
 ## Features
 
-- **Wallet Login** - Authenticate with Petra (Aptos wallet), no passwords or accounts
-- **On-chain Messaging** - Send messages between Aptos wallets, stored via Shelby Protocol
-- **E2E Encryption** - Messages encrypted with TweetNaCl box (Curve25519-XSalsa20-Poly1305)
-- **Outbound Email** - Send to Gmail, Outlook, or any email address via self-hosted SMTP
-- **Key Derivation** - Encryption keypair derived from wallet signature, no extra keys to manage
-- **Local + Server Storage** - Client-side localStorage for wallet messages, SQLite for API messages
+- **Wallet Login** — Authenticate with Petra (Aptos wallet), no passwords or accounts
+- **Custom Email Address** — Claim a unique `yourname@shelmail.xyz` address on first login
+- **Send & Receive Email** — Full SMTP integration: send to Gmail/Outlook/any address, receive replies back
+- **On-chain Messaging** — Send messages between Aptos wallets, stored via Shelby Protocol
+- **E2E Encryption** — Messages encrypted with TweetNaCl box (Curve25519-XSalsa20-Poly1305)
+- **Gmail-inspired UI** — Clean, familiar interface with search, compose, inbox, and sent folders
+- **Key Derivation** — Encryption keypair derived from wallet signature, no extra keys to manage
+- **Self-Hosted** — Runs on your own server with Postfix + OpenDKIM for full email deliverability
 
 ## Tech Stack
 
@@ -21,7 +27,8 @@ Decentralized webmail built on Aptos blockchain and Shelby Protocol. Send encryp
 | Storage | Shelby Protocol (blob storage) |
 | Encryption | TweetNaCl |
 | Database | better-sqlite3 |
-| Email | Nodemailer (self-hosted SMTP) |
+| Email (outbound) | Nodemailer + Postfix + OpenDKIM |
+| Email (inbound) | Postfix pipe transport + mailparser |
 
 ## Project Structure
 
@@ -30,7 +37,8 @@ shelbymail/
 ├── app/
 │   ├── layout.js              # Root layout
 │   ├── page.js                # Redirects to /inbox
-│   ├── globals.css            # Tailwind imports + base styles
+│   ├── globals.css            # Tailwind + Gmail-style base styles
+│   ├── icon.svg               # Favicon
 │   ├── inbox/page.js          # Inbox view
 │   ├── sent/page.js           # Sent messages view
 │   ├── compose/page.js        # Compose new message
@@ -39,25 +47,30 @@ shelbymail/
 │       ├── messages/route.js       # GET inbox/sent messages
 │       ├── messages/send/route.js  # POST save message to DB
 │       ├── messages/[id]/route.js  # GET/DELETE single message
-│       └── send-email/route.js     # POST send email via SMTP
+│       ├── send-email/route.js     # POST send email via SMTP
+│       ├── username/route.js       # GET/POST claim email username
+│       └── incoming/route.js       # GET/DELETE received emails
 ├── components/
 │   ├── AppProviders.jsx       # Wallet + Mail context wrapper
 │   ├── AppShell.jsx           # Layout shell (sidebar + header)
 │   ├── ConnectWalletScreen.jsx # Login screen
-│   ├── MailContext.jsx        # Mail state management
+│   ├── UsernameSetup.jsx      # First-time email address setup
+│   ├── MailContext.jsx        # Mail state + incoming email polling
 │   ├── WalletProvider.jsx     # Aptos wallet adapter config
 │   ├── layout/
-│   │   ├── Header.jsx         # Top bar with wallet address
-│   │   └── Sidebar.jsx        # Navigation sidebar
+│   │   ├── Header.jsx         # Top bar with search + profile
+│   │   └── Sidebar.jsx        # Navigation + compose button
 │   └── mail/
 │       ├── ComposeForm.jsx    # Send to wallet or email
-│       ├── MessageList.jsx    # Message list component
-│       └── MessageView.jsx    # Read single message
+│       ├── MessageList.jsx    # Gmail-style message rows
+│       └── MessageView.jsx    # Read single message + reply
 ├── lib/
 │   ├── crypto.js              # TweetNaCl encrypt/decrypt/keygen
-│   ├── db.js                  # SQLite database (server-side)
+│   ├── db.js                  # SQLite database (messages + users)
 │   ├── shelby.js              # Shelby Protocol blob store/load
 │   └── store.js               # localStorage (client-side)
+├── scripts/
+│   └── incoming-mail.js       # Postfix pipe: parse + save incoming email
 ├── shims/
 │   └── aptos-connect-shim.js  # Shim for unused Aptos Connect plugin
 ├── package.json
@@ -100,7 +113,7 @@ Copy `.env.example` to `.env.local` and configure:
 ```env
 SMTP_HOST=127.0.0.1       # Your SMTP server address
 SMTP_PORT=25               # SMTP port (25, 465, or 587)
-SMTP_FROM=mail@example.com # Sender email address
+MAIL_DOMAIN=yourdomain.com # Domain for email addresses
 ```
 
 ## Production Deployment
@@ -161,16 +174,33 @@ apt install -y postfix opendkim opendkim-tools
 Configure Postfix (`/etc/postfix/main.cf`):
 
 ```
-myhostname = yourdomain.com
+myhostname = mail.yourdomain.com
 mydomain = yourdomain.com
 myorigin = yourdomain.com
-mydestination = yourdomain.com, localhost
-inet_interfaces = loopback-only
+mydestination = yourdomain.com, mail.yourdomain.com, localhost
+inet_interfaces = all
 smtp_tls_security_level = may
 milter_protocol = 6
 milter_default_action = accept
 smtpd_milters = inet:localhost:8891
 non_smtpd_milters = inet:localhost:8891
+transport_maps = hash:/etc/postfix/transport
+```
+
+Set up transport pipe for incoming mail:
+
+```bash
+# /etc/postfix/transport
+yourdomain.com    shelbymail:
+
+postmap /etc/postfix/transport
+```
+
+Add to `/etc/postfix/master.cf`:
+
+```
+shelbymail unix -       n       n       -       -       pipe
+  flags=DRX user=nobody argv=/usr/bin/node /path/to/shelbymail/scripts/incoming-mail.js
 ```
 
 Generate DKIM keys:
@@ -210,28 +240,41 @@ Add these at your domain registrar:
 | Type | Name | Value |
 |------|------|-------|
 | A | @ | Your server IP |
-| A | www | Your server IP |
+| A | mail | Your server IP |
+| MX | @ | `10 mail.yourdomain.com` |
 | TXT | @ | `v=spf1 ip4:YOUR_IP -all` |
 | TXT | mail._domainkey | Contents of `/etc/opendkim/keys/yourdomain.com/mail.txt` |
 | TXT | _dmarc | `v=DMARC1; p=none; rua=mailto:admin@yourdomain.com` |
 
-Also set a **PTR (reverse DNS)** record with your hosting provider pointing your IP to your domain.
+Also set a **PTR (reverse DNS)** record with your hosting provider pointing your IP to `mail.yourdomain.com`.
 
 ## How It Works
 
-### Wallet-to-Wallet Messaging
+### Email Address Setup
 
-1. User connects Petra wallet
-2. App derives an encryption keypair from a wallet signature
-3. When sending to an Aptos address, the message is encrypted with the recipient's public key using TweetNaCl box
-4. Message metadata is stored locally; blob data goes to Shelby Protocol on testnet
-5. Recipient decrypts with their derived keypair
+1. User connects Petra wallet at [mail.shelmail.xyz](https://mail.shelmail.xyz)
+2. On first login, a modal prompts to claim a username (e.g. `alice`)
+3. This creates a permanent email address: `alice@shelmail.xyz`
+4. The username is stored in SQLite and can only be set once
 
-### Wallet-to-Email
+### Sending Email
 
-1. User enters an email address in the compose form
-2. The app calls `/api/send-email` which sends via the local Postfix SMTP server
-3. Postfix signs the email with DKIM before delivery
+1. User composes a message with their `username@shelmail.xyz` as the sender
+2. If the recipient is an email address, it sends via Postfix SMTP with DKIM signing
+3. If the recipient is an Aptos wallet address, it sends on-chain (encrypted if possible)
+
+### Receiving Email
+
+1. External email (e.g. from Gmail) arrives at the server on port 25
+2. Postfix accepts mail for `@shelmail.xyz` and pipes it to `scripts/incoming-mail.js`
+3. The script parses the email with `mailparser` and saves it to the SQLite `incoming` table
+4. The app polls `/api/incoming` every 15 seconds and displays new mail in the inbox
+
+### Wallet-to-Wallet Encryption
+
+1. App derives a NaCl keypair from a wallet signature
+2. Messages are encrypted with the recipient's public key using TweetNaCl box
+3. Only the recipient can decrypt with their derived private key
 
 ## Notes
 
@@ -239,6 +282,7 @@ Also set a **PTR (reverse DNS)** record with your hosting provider pointing your
 - `better-sqlite3` requires `build-essential` on Linux for native compilation
 - Shelby SDK is on testnet; API may change
 - The build uses webpack (`next build --webpack`) because Turbopack has alias resolution issues with the Aptos Connect shim
+- Incoming mail requires port 25 open and proper MX records pointing to your server
 
 ## License
 
